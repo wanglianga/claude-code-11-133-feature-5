@@ -7,8 +7,10 @@ import {
   type Candidate,
   type EventInfo,
   type OffsetTable,
+  type ReminderRuleInfo,
 } from '../api/client';
 import { getZone, resolveDateTime, utcToLocal, type Choice } from '../core/tz';
+import { advanceLabel, fmtUtcMin, normalizeAdvanceList, parseAdvanceInput } from '../core/reminderUtils';
 import { hhmmToMin, minToHHMM, todayStr } from '../utils/date';
 
 export interface ModalState {
@@ -103,6 +105,51 @@ export default function EventModal(p: Props) {
   const [formError, setFormError] = useState('');
   const [unknownOp, setUnknownOp] = useState(false);
   const [querying, setQuerying] = useState(false);
+  // 提醒：非负提前分钟数集合（锚定会议开始，与页面刷新时间无关）
+  const [reminderMinutes, setReminderMinutes] = useState<number[]>([]);
+  const [reminderInput, setReminderInput] = useState('');
+  const [reminderRules, setReminderRules] = useState<ReminderRuleInfo[]>([]);
+  const [remindersBusy, setRemindersBusy] = useState(false);
+
+  // 编辑模式：加载当前时间版的提醒集合
+  useEffect(() => {
+    if (!ev) return;
+    api
+      .eventReminders(ev.uid)
+      .then((r) => {
+        const pending = r.reminders.filter((x) => x.status === 'pending');
+        setReminderMinutes(pending.map((x) => x.advance_min));
+        setReminderRules(pending);
+      })
+      .catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ev?.uid]);
+
+  function addReminderMinute() {
+    const n = parseAdvanceInput(reminderInput);
+    if (n === null) {
+      setFormError('提前量必须是非负整数分钟（0 表示会议开始时）。');
+      return;
+    }
+    setFormError('');
+    setReminderMinutes((list) => normalizeAdvanceList([...list, n]));
+    setReminderInput('');
+  }
+
+  async function saveReminders() {
+    if (!ev) return;
+    setRemindersBusy(true);
+    try {
+      const r = await api.putEventReminders(ev.uid, reminderMinutes);
+      setReminderRules(r.reminders.filter((x) => x.status === 'pending'));
+      setReminderMinutes(r.reminders.filter((x) => x.status === 'pending').map((x) => x.advance_min));
+      p.notify(`提醒已保存：${r.reminders.length} 条（时间版 v${r.time_version}，到期=开始-提前量）`, 'success');
+    } catch (err) {
+      p.notify((err as Error).message, 'error');
+    } finally {
+      setRemindersBusy(false);
+    }
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -167,6 +214,14 @@ export default function EventModal(p: Props) {
           { calendar_id: calendarId, title: title.trim(), description, created_zone_id: zoneId, start: startInput, end: endInput, operation_id: opId },
           opId,
         );
+        // 创建后顺带登记提醒（到期=开始-提前量，锚定会议开始）
+        if (reminderMinutes.length > 0) {
+          try {
+            await api.putEventReminders(res.event.uid, reminderMinutes);
+          } catch (err) {
+            p.notify(`会议已创建，但提醒登记失败：${(err as Error).message}`, 'error');
+          }
+        }
         p.onSaved(res, true);
       } else if (ev) {
         const res = await api.updateEvent(
@@ -318,6 +373,59 @@ export default function EventModal(p: Props) {
             <div className="field full">
               <label>描述 / 备注</label>
               <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="议程、参会地区、注意事项（不接真实邮箱）" maxLength={10000} />
+            </div>
+
+            <div className="field full">
+              <label>提醒（应用内提醒中心 · 非负提前分钟数）</label>
+              <div className="reminder-edit">
+                <div className="chip-row">
+                  {reminderMinutes.length === 0 && <span className="chip-empty">未设置提醒</span>}
+                  {reminderMinutes.map((m) => (
+                    <span key={m} className="chip">
+                      {advanceLabel(m)}
+                      <button
+                        type="button"
+                        className="chip-x"
+                        aria-label={`移除${advanceLabel(m)}`}
+                        onClick={() => setReminderMinutes((list) => list.filter((x) => x !== m))}
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <div className="reminder-add-row">
+                  <input
+                    value={reminderInput}
+                    onChange={(e) => setReminderInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), addReminderMinute())}
+                    placeholder="提前分钟数，如 10（0=开始时）"
+                    inputMode="numeric"
+                  />
+                  <button type="button" className="btn ghost sm" onClick={addReminderMinute}>
+                    添加
+                  </button>
+                  {!isCreate && (
+                    <button type="button" className="btn sm" onClick={saveReminders} disabled={remindersBusy}>
+                      {remindersBusy ? '保存中…' : '保存提醒设置'}
+                    </button>
+                  )}
+                </div>
+                {!isCreate && reminderRules.length > 0 && (
+                  <div className="reminder-due-list">
+                    {reminderRules.map((r) => (
+                      <div key={r.id} className="reminder-due-item">
+                        {advanceLabel(r.advance_min)} → 到期 {fmtUtcMin(r.due_utc_min)}
+                        {r.expected_discover_utc_min !== r.due_utc_min && `（安静延后至 ${fmtUtcMin(r.expected_discover_utc_min)}）`}
+                        {r.quiet_status === 'undetermined' && '（安静时段无法确定）'}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="quiet-hint">
+                  到期 UTC = 会议开始 − 提前量；改期后按新时间版重新登记，旧提醒自动作废。{isCreate ? '创建会议后一并登记。' : ''}
+                </div>
+              </div>
             </div>
 
             <div className="field full">

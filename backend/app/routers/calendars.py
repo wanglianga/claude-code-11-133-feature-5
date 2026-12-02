@@ -61,7 +61,5 @@ def delete_calendar(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    cal = svc.get_owned_calendar(db, user, calendar_id)
-    db.delete(cal)  # 级联删除其事件
-    db.commit()
+    svc.delete_calendar(db, user, calendar_id)  # 先作废其事件的提醒，再级联删除
     return {"ok": True, "deleted_calendar_id": calendar_id}

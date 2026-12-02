@@ -81,6 +81,27 @@ class ResolveLocalRequest(BaseModel):
     minute_of_day: int = Field(ge=0, lt=1440)
 
 
+class RemindersPut(BaseModel):
+    """替换某次会议当前时间版的提醒集合：非负提前分钟数列表（0=会议开始时）。"""
+
+    advance_minutes: list[int] = Field(default_factory=list, max_length=32)
+
+
+class SnoozeRequest(BaseModel):
+    """稍后提醒：以当前时刻 + minutes 产生带父提醒身份的新到期记录。"""
+
+    minutes: int = Field(gt=0, le=1_000_000)
+
+
+class QuietHoursPut(BaseModel):
+    """本地安静时段：依虚构偏移表解释为 UTC 禁打扰区间（支持跨午夜）。"""
+
+    enabled: bool
+    zone_id: str = Field(min_length=1, max_length=64)
+    start_minute_of_day: int = Field(ge=0, lt=1440)
+    end_minute_of_day: int = Field(ge=0, lt=1440)
+
+
 class OperationQueryResponse(BaseModel):
     operation_id: str
     kind: str

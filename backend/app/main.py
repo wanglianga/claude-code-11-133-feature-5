@@ -6,15 +6,18 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import calendar_service as svc
+from . import reminder_runtime
 from .config import settings
 from .database import engine, init_db
-from .routers import auth, calendars, calendar_view, events, operations, tz as tz_router
+from .routers import auth, calendars, calendar_view, events, operations, reminders as reminders_router, tz as tz_router
 from . import tzengine
 
 app = FastAPI(
@@ -47,11 +50,39 @@ app.include_router(tz_router.router)
 app.include_router(events.router)
 app.include_router(calendar_view.router)
 app.include_router(operations.router)
+app.include_router(reminders_router.router)
+
+_reminder_stop: "asyncio.Event | None" = None
+_reminder_task: "asyncio.Task | None" = None
 
 
 @app.on_event("startup")
 def _startup() -> None:
     init_db()
+    # 应用恢复：立即补查已到期且未登记者，按到期先后进入错过清单
+    reminder_runtime.recover_on_startup()
+
+
+@app.on_event("startup")
+async def _startup_reminder_loop() -> None:
+    # 常驻周期扫描（周期 ≤45 秒）：进程持续运行时非安静待发现项最多 60 秒被发现
+    global _reminder_stop, _reminder_task
+    _reminder_stop = asyncio.Event()
+    _reminder_task = asyncio.create_task(reminder_runtime.scan_loop(_reminder_stop))
+
+
+@app.on_event("shutdown")
+async def _shutdown_reminder_loop() -> None:
+    global _reminder_stop, _reminder_task
+    if _reminder_stop is not None:
+        _reminder_stop.set()
+    if _reminder_task is not None:
+        try:
+            await asyncio.wait_for(_reminder_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):  # pragma: no cover
+            _reminder_task.cancel()
+    _reminder_stop = None
+    _reminder_task = None
 
 
 @app.get("/api/health", tags=["meta"])

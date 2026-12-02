@@ -24,6 +24,8 @@ class Settings:
         ).split(",") if o.strip()
     )
     token_ttl_days: int = int(_env("TOKEN_TTL_DAYS", "30"))
+    # 提醒中心：常驻扫描周期（秒），硬上限 45（超出会被钳制）
+    reminder_scan_seconds: int = int(_env("REMINDER_SCAN_SECONDS", "45"))
 
 
 settings = Settings()

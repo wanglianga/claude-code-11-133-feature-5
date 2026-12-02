@@ -7,6 +7,13 @@
 零解拒绝与两解显式选择、乐观修订与 operation_id 幂等查询。账号为本地虚构账号，
 不接真实邮箱。
 
+内置**应用内提醒中心**：对单次会议设若干非负提前分钟数，提醒身份由
+「会议号 + 时间版 + 提前量」组成，到期 UTC = 会议开始 − 提前量；服务端常驻
+周期扫描（≤45s）+ 启动恢复补查（关闭期间到期的进错过清单，记录实际发现时刻）；
+支持本地安静时段（依虚构偏移表解释为 UTC 禁打扰区间，覆盖不够报「无法确定」）、
+已读/稍后/完成分离、改期/取消自动作废旧时间版提醒。**不发送邮件或系统推送，
+不承诺应用关闭期间的即时通知。**
+
 ---
 
 ## 1. 一键启动（Docker Compose，推荐验收方式）
@@ -14,7 +21,7 @@
 要求：Docker / Docker Compose v2。
 
 ```bash
-cd /workspace/133          # 仓库根目录（含 docker-compose.yml）
+cd <仓库根目录>   # 含 docker-compose.yml 的目录
 docker compose up --build
 ```
 
@@ -67,6 +74,20 @@ docker compose up --build
 - 编辑弹窗左下角有「删除会议」（带确认与预期修订），删除后该事件所有日切片消失、
   详情接口 404，可对照 `scripts/verify_scenarios.py` 的删桥接长会一致性检查。
 
+**提醒中心验收路径**（用 `ana / fictional123` 登录）：
+
+- 打开任意会议编辑弹窗 → 「提醒」区输入 `10` 点「添加」（可多条，0=会议开始时）
+  → 「保存提醒设置」；到期 UTC = 会议开始 − 提前量，逐条列出（含安静延后/无法确定标注）；
+- 点顶栏 🔔 打开提醒中心：五个页签（待办 / 错过 / 即将到期 / 已作废 / 已完成），
+  顶部可设本地安静时段（如 FIC-ALPHA 22:00–07:00，依偏移表解释为 UTC 禁打扰区间）；
+- 对待办可「标为已读」（已读≠完成）、「稍后 10 分钟」（产生带父提醒身份的新到期记录）、
+  「完成」（完成历史在改期/取消后仍保留）；
+- 把设有提醒的会议**拖动改期**：旧时间版提醒（含已发现待办）全部作废进「已作废」，
+  并按原提前量在新时间版重新登记（见「即将到期」）；删除会议同理作废但不重登记；
+- 提醒到期由服务端常驻扫描发现（周期 ≤45 秒，运行中最多 60 秒）；关闭后端再启动，
+  关闭期间到期的提醒会在启动恢复时进入「错过」页签，并标注**实际发现时刻**；
+- 提前量锚定会议开始时刻落库，刷新页面/重开应用不会改变提前量。
+
 ---
 
 ## 3. 本地开发启动（本工作区已实际执行的方式）
@@ -78,7 +99,7 @@ PostgreSQL 18（`127.0.0.1:5432`，库/用户/密码均为 `ccdev`，库 `ccdev`
 ### 3.1 后端（FastAPI + SQLAlchemy + PostgreSQL）
 
 ```bash
-cd /workspace/133/backend
+cd backend           # 仓库根目录下
 
 # 首次：创建项目专用 venv 并安装依赖（仓库内已建好 .venv 且依赖已装，可跳过）
 /opt/python-3.12/bin/python3 -m venv ../.venv
@@ -94,12 +115,13 @@ cd /workspace/133/backend
 
 可用环境变量覆盖：`DATABASE_URL`（默认
 `postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/ccdev`）、
-`TZ_TABLE_PATH`（默认自动定位仓库根 `tz/offset_table.json`）、`CORS_ORIGINS`。
+`TZ_TABLE_PATH`（默认自动定位仓库根 `tz/offset_table.json`）、`CORS_ORIGINS`、
+`REMINDER_SCAN_SECONDS`（提醒常驻扫描周期，默认 45，硬上限 45 秒）。
 
 ### 3.2 前端（React 18 + TypeScript + Vite）
 
 ```bash
-cd /workspace/133/frontend
+cd frontend          # 仓库根目录下
 
 # 安装依赖（node_modules 已安装；若 npm 缓存目录 /home/node/.npm 因属主问题报 EACCES，
 # 改用可写缓存：npm_config_cache=/tmp/npm-cache npm install）
@@ -122,13 +144,13 @@ cd /workspace/133/frontend
 > 以下命令均在本容器内**实际运行过**，结论为真实输出；完整逐项报告见
 > [`VERIFICATION_REPORT.md`](VERIFICATION_REPORT.md)（由脚本生成）。
 
-### 4.1 后端自动化测试（29 项全部通过）
+### 4.1 后端自动化测试（52 项全部通过）
 
 ```bash
-cd /workspace/133/backend
+cd backend           # 仓库根目录下
 DATABASE_URL=postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/ccdev_test \
   ../.venv/bin/python -m pytest tests/ -q
-# 结果：29 passed
+# 结果：52 passed
 ```
 
 `tests/` 覆盖：偏移表两个锚点的精确反解（`[180,240)` 零解、
@@ -136,14 +158,20 @@ DATABASE_URL=postgresql+psycopg://ccdev:ccdev@127.0.0.1:5432/ccdev_test \
 布局排序/最小可用列/半开边界/组宽/删桥拆组/拖动重排、API 全流程
 （注册登录、零解 422、两解 409+候选、修订冲突 409 不覆盖、operation_id
 幂等回放与按号查询、拖动保时长、跨午夜两片、切时区投影不变、冲突不拒绝、
-跨账号隔离）、种子场景与删除桥接长会一致性。测试使用独立库 `ccdev_test`，
+跨账号隔离）、种子场景与删除桥接长会一致性，以及**提醒中心 23 项**
+（登记身份与幂等替换、验收场景「10:00 提前 10 分、09:49 改 11:00、10:40 关闭、
+11:10 恢复进错过清单」、改期作废已完成保留、取消与旧任务回包拦截、
+时间版只在改时间时 +1、发现只生成一次、8 并发两标签原子登记、时间回退不重放、
+错过只在恢复补查时标记、安静时段延后/无法确定、已读/稍后/完成分离、
+稍后落安静区同规则延后、稍后记录随改期作废、提醒中心逐条一致、
+删除日历级联作废提醒、API 全流程与鉴权）。测试使用独立库 `ccdev_test`，
 每用例清表。
 
-### 4.2 前端核心逻辑测试与构建（11 项全部通过）
+### 4.2 前端核心逻辑测试与构建（18 项全部通过）
 
 ```bash
-cd /workspace/133/frontend
-./node_modules/.bin/vitest run      # 结果：Test Files 2 passed，Tests 12 passed
+cd frontend          # 仓库根目录下
+./node_modules/.bin/vitest run      # 结果：Test Files 3 passed，Tests 18 passed
 ./node_modules/.bin/tsc --noEmit    # 结果：0 error
 ./node_modules/.bin/vite build      # 结果：built，dist 产出 index.html + assets
 ```
@@ -152,14 +180,15 @@ TS 引擎是 Python 引擎的同语义镜像，测试直接读取仓库根同一
 `tz/offset_table.json`，钉住锚点事实与布局拓扑；布局测试额外断言
 「同一连通组内每条片段的渲染列分母 `cols` 必须等于组宽」并模拟渲染矩形
 校验垂直交叠片段水平不重叠（回归曾出现先处理片段用未定型列数导致长会
-全宽覆盖、A1/A2 重叠的问题）。
+全宽覆盖、A1/A2 重叠的问题）。提醒工具函数测试钉住提前量解析（非负整数）、
+集合规整、安静时段边界校验与标签格式化。
 
 ### 4.3 端到端场景脚本（对运行中的真实服务发 HTTP，37 项全部通过）
 
 先按 3.1 启动后端并确保已 `python -m app.seed`，然后：
 
 ```bash
-cd /workspace/133
+cd <仓库根目录>
 .venv/bin/python scripts/verify_scenarios.py
 # 结果：SUMMARY: 37 passed, 0 failed；报告写入 VERIFICATION_REPORT.md
 # 对 Docker/nginx 验收：BASE_URL=http://localhost:8080 .venv/bin/python scripts/verify_scenarios.py
@@ -174,7 +203,43 @@ cd /workspace/133
 404、分组由 2 拆为 3 且零遮挡、剩余分片 UTC 全部落在事件记录内、跨午夜两片
 一致；临时日历级联清理（跑完库内仍为 3 用户/4 日历/19 种子事件）。
 
-### 4.4 浏览器交互说明
+### 4.4 提醒中心虚拟时钟驱动（27 项全部通过）
+
+```bash
+cd <仓库根目录>
+.venv/bin/python scripts/reminder_driver.py
+# 结果：SUMMARY: 27 passed, 0 failed；报告写入 VERIFICATION_REMINDERS.md
+```
+
+驱动用**虚拟时钟**（5 秒步长，可模拟关闭/恢复/回拨）在独立测试库上对照两种
+调度策略，实测结论（本次运行）：**持久到期任务路** 72 条到期平均/最大发现延迟
+0.0s/0.0s、索引查询 1 次（启动重建）；**周期扫描路（45s）** 72 条平均/最大
+10.0s/15.0s、索引查询 1066 次；两路均满足运行中最多 60 秒发现、单次
+「查找+登记」模拟耗时 ≤10 秒（实测最大 0.39s）。场景覆盖：验收场景
+（09:49 改期后 09:50 不提醒；10:40 关闭、11:10 恢复，10:50 到期进错过清单，
+实际发现时刻 11:10）、旧任务回包核时间版拦截、安静时段延后与恢复 60 秒保证、
+覆盖不够报无法确定、稍后带父身份、8 并发原子登记（仅 1 条待办）、
+时间回退不重放、改期后提醒中心逐条一致、重开后提前量不重置。
+
+### 4.5 提醒中心 HTTP 端到端（32 项全部通过）
+
+先按 3.1 启动后端，然后：
+
+```bash
+cd <仓库根目录>
+.venv/bin/python scripts/verify_reminders.py
+# 结果：SUMMARY: 32 passed, 0 failed；结果追加到 VERIFICATION_REMINDERS.md
+# 对 Docker/nginx 验收：BASE_URL=http://localhost:8080 .venv/bin/python scripts/verify_reminders.py
+```
+
+实测：登记身份与幂等替换、负提前量 422、发现只生成一次、已读≠完成、
+稍后产生带父身份的新到期记录（完成态不能再稍后 409）、安静时段起止相同 422、
+未来安静窗口内到期不生成待办（即将到期中标注延后至下一非安静分钟）、
+过去安静到期补查发现时标明原到期与延后原因、改期时间版 +1 且旧版作废/新版
+按提前量重登记、取消会议全部作废而完成历史保留、调度器统计（周期 ≤45s、
+保证 60s）、未登录 401。
+
+### 4.6 浏览器交互说明
 
 本容器内没有可用的无头浏览器，因此**未执行真实鼠标点击的浏览器自动化**；
 UI 的正确性由 `tsc` 严格类型检查、生产构建、Vite dev 服务与 `/api` 代理冒烟、
@@ -228,6 +293,42 @@ A1/A2 重叠的 P0 缺陷，已修复并由上述回归测试与探针锁定。�
   `expected_revision`，不匹配返回 `409 REVISION_CONFLICT` 与当前事件，
   不覆盖旧数据；前端弹窗据此提示并加载最新版本。
 
+## 5.1 提醒中心模型（本题要点的实现位置）
+
+- **身份与到期**：`reminder_rules` 唯一约束 `(event_uid, time_version, advance_min)`
+  即「会议号 + 时间版 + 提前量」；`due_utc_min = start_utc_min − advance_min`，
+  提前量锚定会议开始落库，与页面刷新时间无关。`Event.time_version` 仅在实际
+  起止时刻改变时 +1（改标题不 bump）。
+- **到期记录与待办**：`reminder_dues`（initial 随登记创建；snooze 由稍后产生，
+  带父提醒身份 rule_id + parent_todo_id，唯一约束 `(rule_id, kind, due_utc_min)`）；
+  发现时原子翻转 `status`（`UPDATE ... WHERE status='pending'`，SAVEPOINT 保护）
+  并插入 `reminder_todos`（`due_id` 唯一）——**发现只生成一次待办**，两标签/
+  两进程并发补查也只落一条。
+- **改期/取消**：改期（时间版 +1）使旧时间版全部未完成产物作废——未发现的到期
+  记录与已发现未完成待办（含稍后产生的记录），完成历史保留；并按旧提前量集合在
+  新时间版重登记。取消会议（含删除日历级联）全部作废不重登记。持久任务的旧回调
+  核 `time_version` 与状态，**旧任务回包不得重建待办**。
+- **两种调度策略**（`backend/app/reminder_schedulers.py`，驱动对照实测）：
+  持久到期任务路为每条到期记录维护持久任务（库记录为持久形态，内存定时器随库
+  重建，改期/取消即失效），运行中最接近到期时刻；周期扫描路统一周期
+  （≤45 秒）查询待提醒时间索引，常驻任务少、发现延迟至多一个扫描周期。
+  两路均保证运行中最多 60 秒发现；运行时采用周期扫描
+  （`REMINDER_SCAN_SECONDS`，默认 45，超 45 钳制），启动时先恢复补查。
+- **恢复补查（错过清单）**：应用启动/恢复立即扫描已到期且未登记者，按到期先后
+  生成待办并标 `missed=true` 进错过清单，`discovered_at_min` 为**实际发现时刻**
+  （不伪造准时）；运行中发现的项不标错过。
+- **安静时段**：每用户一条本地时段设置（支持跨午夜），用 `offset_at` 把 UTC 分钟
+  映射为本地当日分钟判定禁打扰；到期落其中则在**下一已确认非安静分钟**才生成
+  待办（前向逐分钟扫描，上限 31 天），待办标明原到期与延后原因；偏移表覆盖不够
+  （到期本身或前向扫描越界）报「无法确定」而不猜——按到期发现并标注
+  `quiet_status=undetermined`。60 秒发现保证仅适用于非安静时段内待发现项，
+  安静结束恢复同一保证。
+- **状态机**：`unread → read →（done）`，`unread/read → snoozed →（done）`；
+  已读、稍后、完成三者分开——已读不等于完成；稍后产生带父提醒身份的新到期
+  记录（落安静区按同规则延后）；作废（`invalidated`）由改期/取消/移除触发，
+  完成（`done`）历史永久保留。时间回退不会让已处理记录再出现（只按状态与
+  唯一约束驱动，不回看时钟）。
+
 ## 6. 主要 API（OpenAPI：http://localhost:8000/docs）
 
 `POST /api/auth/register|login`、`GET /api/auth/me`、`POST /api/auth/logout`；
@@ -238,6 +339,14 @@ A1/A2 重叠的 P0 缺陷，已修复并由上述回归测试与探针锁定。�
 `POST /api/events/{uid}/move`、`DELETE /api/events/{uid}`；
 `GET /api/calendar/grid`、`GET /api/calendar/day-layout`；
 `GET /api/operations/{operation_id}`；`GET /api/health`。
+
+提醒中心：`GET/PUT /api/events/{uid}/reminders`（按当前时间版查询/替换提前量集合）、
+`GET /api/reminder-center`（待办/错过/即将到期/已作废/已完成，逐条附会议详情）、
+`GET /api/reminder-center/summary`（未读角标）、
+`POST /api/reminder-todos/{id}/read|snooze|done`（已读/稍后/完成分离）、
+`GET/PUT /api/reminder-settings/quiet-hours`（本地安静时段）、
+`POST /api/reminders/discover`（手动触发一次扫描，便于验收）、
+`GET /api/reminders/scheduler`（调度器统计）。
 除注册/登录/健康检查外均需 `Authorization: Bearer <token>`。
 
 ## 7. 目录结构
@@ -248,26 +357,33 @@ A1/A2 重叠的 P0 缺陷，已修复并由上述回归测试与探针锁定。�
 ├── .dockerignore
 ├── tz/offset_table.json        # 唯一虚构偏移表（前后端共用的事实源）
 ├── scripts/verify_scenarios.py # 37 项端到端场景验证，产出 VERIFICATION_REPORT.md
-├── VERIFICATION_REPORT.md      # 最近一次实际验证报告
+├── scripts/reminder_driver.py  # 提醒虚拟时钟驱动（27 项，两调度路对照）
+├── scripts/verify_reminders.py # 提醒中心 HTTP 端到端（32 项）
+├── VERIFICATION_REPORT.md      # 最近一次实际验证报告（日历场景）
+├── VERIFICATION_REMINDERS.md   # 最近一次提醒驱动 + E2E 验证报告
 ├── backend/
 │   ├── Dockerfile  entrypoint.sh  requirements.txt
-│   ├── tests/                  # pytest 29 项（引擎/布局/API/种子场景）
+│   ├── tests/                  # pytest 52 项（引擎/布局/API/种子场景/提醒中心）
 │   └── app/
 │       ├── main.py config.py database.py models.py schemas.py
-│       ├── security.py deps.py operations.py
+│       ├── security.py deps.py operations.py errors.py clock.py
 │       ├── tzengine.py         # 时区引擎（权威）
 │       ├── layout.py           # 分组分栏与重排差异
-│       ├── calendar_service.py # 领域服务/切片/冲突
+│       ├── calendar_service.py # 领域服务/切片/冲突（改期/取消挂钩提醒作废）
+│       ├── reminders.py        # 提醒中心领域服务（登记/发现/安静时段/稍后/作废）
+│       ├── reminder_schedulers.py # 两种调度策略（持久任务/周期扫描，驱动对照）
+│       ├── reminder_runtime.py # 运行时：启动恢复补查 + ≤45s 常驻扫描
 │       ├── seed.py             # 幂等种子（--reset 重建演示账号）
-│       └── routers/            # auth/calendars/tz/events/calendar_view/operations
+│       └── routers/            # auth/calendars/tz/events/calendar_view/operations/reminders
 └── frontend/
     ├── Dockerfile nginx.conf .dockerignore package.json vite.config.ts vitest.config.ts
     └── src/
         ├── main.tsx App.tsx styles.css
         ├── api/client.ts
         ├── core/tz.ts layout.ts        # 与 Python 同构的引擎/布局
-        ├── core/*.test.ts              # vitest 12 项
+        ├── core/reminderUtils.ts       # 提醒纯函数（解析/标签）
+        ├── core/*.test.ts              # vitest 18 项
         ├── calendar/viewUtils.ts
         ├── utils/date.ts
-        └── components/                  # Login/TopBar/Sidebar/CalendarGrid/DayColumn/EventBlock/EventModal/Diagnostics
+        └── components/                  # Login/TopBar/Sidebar/CalendarGrid/DayColumn/EventBlock/EventModal/Diagnostics/ReminderCenter
 ```

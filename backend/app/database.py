@@ -38,3 +38,16 @@ def init_db() -> None:
     from . import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _migrate_columns()
+
+
+def _migrate_columns() -> None:
+    """轻量列迁移：为已存在的老库补新增列（create_all 不会改已有表）。"""
+    from sqlalchemy import text
+
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE events ADD COLUMN IF NOT EXISTS time_version INTEGER NOT NULL DEFAULT 1")
+        )

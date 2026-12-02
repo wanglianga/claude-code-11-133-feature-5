@@ -9,24 +9,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import reminders as rem
 from . import tzengine as tz
+from .clock import utc_now_min
+from .errors import ApiError
 from .layout import LayoutItem, layout_day, validate_layout_no_occlusion
 from .models import Calendar, Event, User
 from .schemas import EventCreate, EventMove, EventUpdate, LocalTimeInput
 
-
-class ApiError(Exception):
-    def __init__(self, status_code: int, error: str, message: str, extra: dict[str, Any] | None = None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.error = error
-        self.message = message
-        self.extra = extra or {}
-
-    def to_http(self) -> HTTPException:
-        detail: dict[str, Any] = {"error": self.error, "message": self.message}
-        detail.update(self.extra)
-        return HTTPException(status_code=self.status_code, detail=detail)
+__all__ = ["ApiError"]
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +51,7 @@ def event_dict(e: Event) -> dict[str, Any]:
         "end_utc_min": e.end_utc_min,
         "duration_min": e.duration_min,
         "revision": e.revision,
+        "time_version": e.time_version,
         "seed_key": e.seed_key,
         "created_at": e.created_at.isoformat() if e.created_at else None,
         "updated_at": e.updated_at.isoformat() if e.updated_at else None,
@@ -198,7 +190,8 @@ def create_event(db: Session, user: User, payload: EventCreate) -> tuple[Event, 
     return ev, conflicts
 
 
-def update_event(db: Session, user: User, uid: str, payload: EventUpdate) -> tuple[Event, list[dict[str, Any]]]:
+def update_event(db: Session, user: User, uid: str, payload: EventUpdate,
+                 now_min: int | None = None) -> tuple[Event, list[dict[str, Any]]]:
     ev = get_owned_event(db, user, uid)
     check_revision(ev, payload.expected_revision)
 
@@ -242,17 +235,23 @@ def update_event(db: Session, user: User, uid: str, payload: EventUpdate) -> tup
     if payload.description is not None:
         ev.description = payload.description
     ev.created_zone_id = zone_id
+    time_changed = start_utc != ev.start_utc_min or end_utc != ev.end_utc_min
     ev.start_utc_min = start_utc
     ev.end_utc_min = end_utc
     ev.duration_min = end_utc - start_utc
     ev.revision = ev.revision + 1
+    if time_changed:
+        # 时间版 +1：旧时间版未完成提醒全部作废，并按旧提前量集合在新版重登记
+        ev.time_version = ev.time_version + 1
+        rem.on_event_time_changed(db, ev, now_min if now_min is not None else utc_now_min())
     db.commit()
     db.refresh(ev)
     conflicts = find_conflicts(db, user, ev.start_utc_min, ev.end_utc_min, exclude_uid=ev.uid)
     return ev, conflicts
 
 
-def move_event(db: Session, user: User, uid: str, payload: EventMove) -> tuple[Event, list[dict[str, Any]]]:
+def move_event(db: Session, user: User, uid: str, payload: EventMove,
+               now_min: int | None = None) -> tuple[Event, list[dict[str, Any]]]:
     """拖动移动：只改开始时刻，默认保留原 UTC 持续分钟数。"""
     ev = get_owned_event(db, user, uid)
     check_revision(ev, payload.expected_revision)
@@ -261,20 +260,38 @@ def move_event(db: Session, user: User, uid: str, payload: EventMove) -> tuple[E
         raise ApiError(422, "INVALID_DURATION", "持续分钟数必须是正整数")
     new_start = payload.start_utc_min
     new_end = new_start + duration
+    time_changed = new_start != ev.start_utc_min or new_end != ev.end_utc_min
     ev.start_utc_min = new_start
     ev.end_utc_min = new_end
     ev.duration_min = duration
     ev.revision = ev.revision + 1
+    if time_changed:
+        ev.time_version = ev.time_version + 1
+        rem.on_event_time_changed(db, ev, now_min if now_min is not None else utc_now_min())
     db.commit()
     db.refresh(ev)
     conflicts = find_conflicts(db, user, ev.start_utc_min, ev.end_utc_min, exclude_uid=ev.uid)
     return ev, conflicts
 
 
-def delete_event(db: Session, user: User, uid: str, expected_revision: int | None = None) -> None:
+def delete_event(db: Session, user: User, uid: str, expected_revision: int | None = None,
+                 now_min: int | None = None) -> None:
     ev = get_owned_event(db, user, uid)
     check_revision(ev, expected_revision)
+    # 取消会议：全部时间版的未完成提醒作废（完成历史保留），同事务提交
+    rem.on_event_deleted(db, ev, now_min if now_min is not None else utc_now_min())
     db.delete(ev)
+    db.commit()
+
+
+def delete_calendar(db: Session, user: User, calendar_id: int, now_min: int | None = None) -> None:
+    """删除日历：先作废其全部事件的未完成提醒（等同逐场取消），再级联删除。"""
+    cal = get_owned_calendar(db, user, calendar_id)
+    now = now_min if now_min is not None else utc_now_min()
+    events = db.scalars(select(Event).where(Event.calendar_id == cal.id)).all()
+    for ev in events:
+        rem.on_event_deleted(db, ev, now)
+    db.delete(cal)
     db.commit()
 
 

@@ -31,6 +31,7 @@ export interface EventInfo {
   end_utc_min: number;
   duration_min: number;
   revision: number;
+  time_version: number;
   seed_key?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
@@ -171,6 +172,129 @@ export interface MutationResult {
   operation_id?: string;
 }
 
+// ---------------------------------------------------------------------------
+// 提醒中心
+// ---------------------------------------------------------------------------
+
+export type QuietStatus = 'not_quiet' | 'deferred' | 'undetermined';
+export type TodoState = 'unread' | 'read' | 'snoozed' | 'done' | 'invalidated';
+
+export interface ReminderRuleInfo {
+  id: number;
+  event_uid: string;
+  time_version: number;
+  advance_min: number;
+  due_utc_min: number;
+  status: 'pending' | 'invalidated';
+  expected_discover_utc_min: number;
+  quiet_status: QuietStatus;
+  defer_reason?: string | null;
+  invalidated_at_min?: number | null;
+  invalidate_reason?: string | null;
+}
+
+export interface EventRemindersResponse {
+  event_uid: string;
+  event_id: number;
+  time_version: number;
+  start_utc_min: number;
+  reminders: ReminderRuleInfo[];
+}
+
+export interface ReminderEventBrief {
+  uid: string;
+  id: number;
+  title: string;
+  start_utc_min: number;
+  end_utc_min: number;
+  revision: number;
+  time_version: number;
+}
+
+export interface ReminderTodoInfo {
+  item_type: 'todo';
+  id: number;
+  event_uid: string;
+  event_id: number;
+  event_title: string;
+  time_version: number;
+  advance_min: number;
+  kind: 'initial' | 'snooze';
+  parent_todo_id?: number | null;
+  due_utc_min: number;
+  expected_discover_utc_min: number;
+  discovered_at_min: number;
+  missed: boolean;
+  deferred: boolean;
+  defer_reason?: string | null;
+  quiet_status: QuietStatus;
+  state: TodoState;
+  state_updated_at_min: number;
+  done_at_min?: number | null;
+  invalidated_at_min?: number | null;
+  invalidate_reason?: string | null;
+  event: ReminderEventBrief | null;
+}
+
+export interface ReminderScheduledInfo {
+  item_type: 'scheduled';
+  id: string;
+  due_id: number;
+  event_uid: string;
+  event_id: number | null;
+  event_title: string;
+  time_version: number;
+  advance_min: number;
+  kind: 'initial' | 'snooze';
+  parent_todo_id?: number | null;
+  due_utc_min: number;
+  state: 'invalidated';
+  invalidated_at_min?: number | null;
+  invalidate_reason?: string | null;
+  event: ReminderEventBrief | null;
+}
+
+export type ReminderInvalidatedItem = ReminderTodoInfo | ReminderScheduledInfo;
+
+export interface UpcomingInfo {
+  due_id: number;
+  event_uid: string;
+  event_id: number | null;
+  event_title: string;
+  time_version: number;
+  advance_min: number;
+  kind: 'initial' | 'snooze';
+  parent_todo_id?: number | null;
+  due_utc_min: number;
+  expected_discover_utc_min: number;
+  quiet_status: QuietStatus;
+  defer_reason?: string | null;
+}
+
+export interface QuietHoursInfo {
+  enabled: boolean;
+  zone_id: string | null;
+  start_minute_of_day: number | null;
+  end_minute_of_day: number | null;
+}
+
+export interface ReminderCenterResponse {
+  now_utc_min: number;
+  quiet_hours: QuietHoursInfo;
+  todos: ReminderTodoInfo[];
+  missed: ReminderTodoInfo[];
+  invalidated: ReminderInvalidatedItem[];
+  done: ReminderTodoInfo[];
+  upcoming: UpcomingInfo[];
+}
+
+export interface ReminderSummary {
+  now_utc_min: number;
+  unread: number;
+  missed_unread: number;
+  next_pending_due_utc_min: number | null;
+}
+
 export class ApiClientError extends Error {
   status: number;
   detail: unknown;
@@ -294,6 +418,26 @@ export const api = {
       'GET',
       `/operations/${encodeURIComponent(opId)}`,
     ),
+
+  // 提醒中心
+  eventReminders: (uid: string) => request<EventRemindersResponse>('GET', `/events/${uid}/reminders`),
+  putEventReminders: (uid: string, advanceMinutes: number[]) =>
+    request<EventRemindersResponse>('PUT', `/events/${uid}/reminders`, { advance_minutes: advanceMinutes }),
+  reminderCenter: () => request<ReminderCenterResponse>('GET', '/reminder-center'),
+  reminderSummary: () => request<ReminderSummary>('GET', '/reminder-center/summary'),
+  todoRead: (id: number) => request<{ ok: boolean; id: number; state: TodoState }>('POST', `/reminder-todos/${id}/read`),
+  todoDone: (id: number) =>
+    request<{ ok: boolean; id: number; state: TodoState; done_at_min: number }>('POST', `/reminder-todos/${id}/done`),
+  todoSnooze: (id: number, minutes: number) =>
+    request<{ ok: boolean; id: number; state: TodoState; snooze_due: { due_id: number; due_utc_min: number } }>(
+      'POST',
+      `/reminder-todos/${id}/snooze`,
+      { minutes },
+    ),
+  getQuietHours: () => request<QuietHoursInfo>('GET', '/reminder-settings/quiet-hours'),
+  putQuietHours: (body: { enabled: boolean; zone_id: string; start_minute_of_day: number; end_minute_of_day: number }) =>
+    request<QuietHoursInfo>('PUT', '/reminder-settings/quiet-hours', body),
+  discoverNow: () => request<{ ok: boolean; discovered: number[]; count: number }>('POST', '/reminders/discover'),
 
   grid: (zoneId: string, startDate: string, days: number, calendarId?: number | null) => {
     const p = new URLSearchParams({ zone_id: zoneId, start_date: startDate, days: String(days) });

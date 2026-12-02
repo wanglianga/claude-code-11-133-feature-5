@@ -26,6 +26,7 @@ import CalendarGrid from './components/CalendarGrid';
 import EventModal, { type ModalState } from './components/EventModal';
 import AmbiguousChoiceDialog from './components/AmbiguousChoiceDialog';
 import Diagnostics, { type DiffRecord } from './components/Diagnostics';
+import ReminderCenter from './components/ReminderCenter';
 
 interface Toast {
   id: number;
@@ -49,6 +50,8 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [diagOpen, setDiagOpen] = useState(false);
   const [lastDiff, setLastDiff] = useState<DiffRecord | null>(null);
+  const [reminderOpen, setReminderOpen] = useState(false);
+  const [reminderCount, setReminderCount] = useState(0);
   // 拖拽/改结束落到回拨重复窗口时，等待用户明确选择早一次/晚一次
   const [pendingChoice, setPendingChoice] = useState<{
     kind: 'move' | 'resize';
@@ -107,6 +110,21 @@ export default function App() {
       .then((r) => setCalendars(r.calendars))
       .catch((e) => notify(`日历加载失败：${e.message}`, 'error'));
   }, [user, notify]);
+
+  // 提醒角标：每 30 秒轮询未读数（服务端常驻扫描 ≤45s 保证发现，前端只读结果）
+  const refreshReminderSummary = useCallback(() => {
+    if (!getToken()) return;
+    api
+      .reminderSummary()
+      .then((s) => setReminderCount(s.unread + s.missed_unread))
+      .catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    if (!user) return;
+    refreshReminderSummary();
+    const t = window.setInterval(refreshReminderSummary, 30000);
+    return () => window.clearInterval(t);
+  }, [user, refreshReminderSummary]);
 
   useEffect(() => {
     localStorage.setItem(ZONE_KEY, zoneId);
@@ -187,6 +205,7 @@ export default function App() {
   ) {
     setModal(null);
     await loadGrid();
+    refreshReminderSummary(); // 改期会影响提醒时间版，角标同步刷新
     const cc = res.conflict_count ?? res.conflicts?.length ?? 0;
     notify(
       isCreate
@@ -315,6 +334,7 @@ export default function App() {
   async function handleDeleted(ev: EventInfo) {
     setModal(null);
     await loadGrid();
+    refreshReminderSummary(); // 取消会议使未完成提醒作废
     notify(`会议「${ev.title}」已删除，其在各显示日的分片已一并移除`, 'success');
   }
 
@@ -350,6 +370,8 @@ export default function App() {
         onToday={() => setCursor(todayStr())}
         onCursorChange={setCursor}
         onLogout={handleLogout}
+        reminderCount={reminderCount}
+        onOpenReminders={() => setReminderOpen(true)}
       />
 
       <div className="main-row">
@@ -415,6 +437,16 @@ export default function App() {
           candidates={pendingChoice.candidates}
           onChoose={choosePending}
           onCancel={() => setPendingChoice(null)}
+        />
+      )}
+
+      {table && (
+        <ReminderCenter
+          table={table}
+          open={reminderOpen}
+          onClose={() => setReminderOpen(false)}
+          onChanged={refreshReminderSummary}
+          notify={notify}
         />
       )}
 
